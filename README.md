@@ -21,7 +21,7 @@ No port is bound and no loopback authority is exposed, so upstream's `/api` brow
 
 ## Download
 
-Prebuilt macOS builds are on the [releases page](../../releases). Apple silicon only for now.
+**[⬇ DeepSeek-Harness-0.1.0-darwin-arm64.zip](https://github.com/dreambe/deepseek-harness-desktop/releases/latest/download/DeepSeek-Harness-0.1.0-darwin-arm64.zip)** — 214 MB, macOS on Apple silicon. Self-contained: no Node, pnpm, or checkout needed. Every build is on the [releases page](../../releases).
 
 **The build is ad-hoc signed, not notarized.** macOS quarantines anything downloaded from a browser, and Gatekeeper refuses a quarantined bundle that carries no Developer ID — you will get *"DeepSeek Harness is damaged and can't be opened"*, which is misleading: nothing is damaged. Clear the quarantine attribute after unzipping:
 

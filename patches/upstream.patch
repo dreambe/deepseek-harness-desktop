@@ -1,0 +1,942 @@
+diff --git a/.agents/notes/implemented/architecture/2026-08-14-desktop-shell-protocol-carrier.i18n.yaml b/.agents/notes/implemented/architecture/2026-08-14-desktop-shell-protocol-carrier.i18n.yaml
+new file mode 100644
+index 0000000..1aa6512
+--- /dev/null
++++ b/.agents/notes/implemented/architecture/2026-08-14-desktop-shell-protocol-carrier.i18n.yaml
+@@ -0,0 +1,6 @@
++# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
++# side as of the last confirmed-consistent state. Both languages carry equal authority;
++# after editing either side, bring the other along and re-record with:
++#   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-08-14-desktop-shell-protocol-carrier.md
++2026-08-14-desktop-shell-protocol-carrier.md: c6074d0b7bf099ea88ebc55e3f5cdbd2144e3135
++2026-08-14-desktop-shell-protocol-carrier.zh.md: 63d9772967bdec4c2c8c0fda28d3bba13fe02139
+diff --git a/.agents/notes/implemented/architecture/2026-08-14-desktop-shell-protocol-carrier.md b/.agents/notes/implemented/architecture/2026-08-14-desktop-shell-protocol-carrier.md
+new file mode 100644
+index 0000000..c6074d0
+--- /dev/null
++++ b/.agents/notes/implemented/architecture/2026-08-14-desktop-shell-protocol-carrier.md
+@@ -0,0 +1,76 @@
++# Agent Note: The desktop surface carries the client over a protocol handler, not a server
++
++Status: implemented
++
++English | [中文](2026-08-14-desktop-shell-protocol-carrier.zh.md)
++
++## Problem
++
++The GUI layering was designed with a desktop shell in mind — the [layering and RPC protocol note](2026-07-19-gui-layering-and-rpc-protocol.md) lists it as a coming client, names the transport swap as the only new code ("would swap only doFetch"), and rejects packaging by product so that a new application needs zero new packages. The carrier layer says the same from the other side: `dsh-host-webserver` serves browsers only, and a desktop shell "does not reuse it".
++
++Two things stood in the way of actually composing that surface, and neither was the transport.
++
++First, the browser client is not one bundle: forty-odd UI capabilities arrive as `dsh.client` bundles the page fetches from `/plugins/<id>/client.js`, addressed by a `window.__DSH_BOOT__` graph injected into index.html. Both of those are routes on the very server the desktop surface is supposed to do without.
++
++Second, two dual-face packages hard-required that server. `dsh-client-modules` declared `webServer` in its service inject and registered its route and index tap from the service constructor; the `dsh-client-connection` node half did the same for `/api` and the two WebSocket upgrades. Neither row could be dropped from the composition to compensate, because the boot graph is scanned from *live, enabled* Loader entries — disabling either row removes its browser half from the roster the page loads. And a row left injecting a service the composition never provides stays PENDING, which `assertEntriesActivated` rejects as a boot failure.
++
++## Decision
++
++The desktop surface is an assembly module under `apps/desktop` with no new capability package, exactly as the layering note requires. It stacks the same two bundle patches the web surface stacks and adds one patch of its own that removes the browser carrier rows. One protocol handler then answers every path those rows used to serve, reading the same in-process services.
++
++**`webServer` becomes an optional carrier in both dual-face packages.** Each moved its server work behind `ctx.inject(['webServer'], …)`, which is the codebase's own idiom for a service that may be absent — the connection half already treated `apiProxy` that way. The registrations are unchanged where a server exists; where none is composed, the rows still activate, still publish their services, and still appear in the boot graph, having simply registered no routes. `dsh-client-modules`' public face was already sufficient for the alternative carrier: `graph()` and `clientPath(id)` are what the two removed effects were built from, and `injectBootManifest` was already exported.
++
++**The window is served on a registered scheme, not `file:`.** A custom scheme declared `standard`, `secure`, and `supportFetchAPI` gives the page an ordinary origin, which the fetched-bundle roster and the `fetch`-based gateway both need; `file:` reports its origin as the string `null` and cannot carry either. `stream` is declared for the downlinks below.
++
++**The downlinks ride SSE, and the client picks that carrier from the page's scheme.** `AbstractApiClient`'s own `openMux`/`openHost` already read `/api/events.mux` and `/api/events.host` as SSE, and `toFetchHandler` already serves exactly those two paths that way — the isomorphic in-process carrier is built on both halves. `WebApiClient` overrides them with WebSockets for reasons that are specific to a browser over HTTP; a custom scheme carries no WebSocket, and no per-origin socket budget applies. So the desktop carrier is `doFetch` over `globalThis.fetch` and nothing else, inheriting the SSE readers.
++
++The selection is a property of the page rather than configuration, because client plugins take no config: the `__DSH_BOOT__` graph carries `id`/`url`/`rev`/`inject`/`immediately` and no config channel exists to thread a carrier choice through. `isShellCarried(protocol)` reads any non-`http(s)` scheme as shell-carried, which selects the SSE carrier and also settles `isLoopback` — an in-process handler is as local as loopback, while the scheme's authority names nothing a hostname classifier can rule on.
++
++## What the shell replaces
++
++| Removed row | What answers instead |
++|---|---|
++| `webserver` | the registered scheme; no socket is bound |
++| `web-runtime` (dist fallback owner, LAN trust) | the handler's asset branch; there is no bind to sample trust from |
++| `web-startup` (`--port`/`--host`/`--trusted-host`) | nothing — it configured only the two rows above |
++| `client-hmr` | nothing yet; its rebuild stream is a webserver route |
++| `connection`'s `/api` route and upgrades | the handler's gateway branch, over the same `toFetchHandler` |
++| `client-modules`' `/plugins` route and index tap | the handler's bundle and index branches, over `graph()`/`clientPath()` |
++
++`directory-picker` is repointed rather than removed: the adaptive chooser resolves its interaction from the server's bind host, so it injects `webServer`. A desktop window is always the situation that chooser resolves `native` for, so the patch pins the `native` backend and its surface directly.
++
++## What the Electron runtime forces
++
++Two constraints are not stylistic, and both cost a working window before they were understood. Neither is visible from the code that trips over it.
++
++**Startup cannot hang off a top-level `await app.whenReady()`.** Electron does not enter its message loop until the entry module finishes evaluating, so the ready event a top-level await is waiting for can never fire: the app hangs with no window, no error, and — because a GUI-launched Electron has no reachable stdout — nothing printed. `main.ts` therefore puts the whole startup in the ready callback, and its `catch` reports through `dialog.showErrorBox`, since a failure has no terminal to reach. That dialog is synchronous and modal, which is right for a user and worth knowing when automating: it blocks the loop it reports from.
++
++**The Loader's internal module loader is unavailable, and rebuilding cannot fix it.** Bare plugin specifiers normally resolve through Node's internal ESM loader, which the Loader reaches through the optional `node-addon-require-builtin` peer. Under Electron the addon *loads* — this is not an ABI mismatch — and then refuses: `requireBuiltin` reports no compatible `GetAlignedPointerFromEmbedderData` symbol, because it reads Node's module realm through V8 embedder slots that an embedder does not expose. Whatever declared a base then loses it: the fallback anchors bare names at the Loader package, where nothing the host declares resolves.
++
++Two places declare such a base, and both had the same fallback, so both are now resolved by hand with `createRequire(base).resolve` — `mountRootInclude`'s root include for the composition's own rows, and `PresetTree.import` for the rows inside an agent preset. Fixing only the first is what a window that opens but cannot create a session looks like: the tree boots and the UI renders, then `session.create` fails because the default preset cannot mount a single tool. The second base is a different one (the harness composition rather than the preset directory), which is exactly why one fix does not cover both.
++
++## Alternatives considered
++
++**Carry `/api` over Electron IPC.** This is what the layering note sketched, and it works, but it is strictly more code for strictly less: an IPC bridge subclass must re-implement request framing on both sides, and the two downlinks need a second, separate streaming mechanism because IPC has no response body. Serving the same paths on a registered scheme lets the gateway's existing Fetch handler — SSE codec included — carry everything unchanged, and leaves `AbstractApiClient` with one overridden method.
++
++**Load the window over `file://`.** Named in the carrier layer's own documentation, but it does not survive contact with the client roster: relative fetches from a `file:` page have no origin to resolve against, so neither the plugin bundles nor `/api` can be reached. The scheme registration is what the description was reaching for.
++
++**Keep `webServer` required and bind a loopback server the shell talks to.** Rejected: it re-introduces the whole `/api` browser-trust fence — a port any local process can reach, DNS-rebinding defense, a trust list — to solve a problem the desktop surface does not have, since the only caller is the window this process opened.
++
++**Give the client plugins a config channel and select the carrier from cordis.yml.** This is what the repository's "no hardcoded tunables" rule would ordinarily indicate. Rejected as disproportionate: the boot graph carries no config today, so this would mean a new wire field, a new host-side composition step, and a new client-side plumbing path — to express a fact the page already knows. The existing precedent is the fixture carrier, which is likewise selected from the page.
++
++**Package the desktop composition as a `dsh-desktop-app` bundle.** Deferred, not rejected. The patch is currently the app's own file, which matches the layering note's instruction that a mixture is written in the app rather than packaged. A bundle becomes right if a second surface ever stacks this same layer.
++
++## Consequences
++
++The desktop surface binds no port and exposes no loopback authority, so the `/api` trust fence has no subject there; the renderer keeps context isolation on and Node integration off, reaching the host only through the handler. The client half is untouched — same frontend, same roster, same plugins — and gains one carrier subclass of nineteen lines.
++
++The cost is that two packages now register their routes conditionally, so "the connection plugin owns `/api`" is true only of a composition that has a server. Each carries that condition in its own prose, and the boot-graph consequence (a disabled row leaves the browser roster) is why the condition is a `ctx.inject` rather than a disabled row.
++
++Two changes reach beyond this surface: neither `mountRootInclude`'s declared-base branch nor `PresetTree.import` degrades to the Loader's own fallback any more when the internal module loader is missing. Both paths were unreachable for the existing bins, so nothing else changes behavior, but the shared boot and preset packages now carry a resolution rule the desktop surface is the first consumer of.
++
++One capability does not survive the swap, and it is not the transport: index.html transforms. `tapIndex` is a plugin extension point — `client-modules` contributes the boot graph and `ui-theme` the stored theme — but the tap table belongs to `dsh-host-webserver`, so a composition with no server has no chain to run at all. The shell applies the manifest transform directly, since it is load-bearing, and every other contributor is silently skipped; `ui-theme`'s first paint therefore uses the default rather than the stored preference. The tap table is harness knowledge sitting in the carrier that happened to need it first, so the fix is a carrier-neutral owner rather than a second copy of the chain in the shell.
++
++`verify-cordis-config` covers this surface unevenly, because its file discovery and its per-check scopes disagree. Discovery is a repository-wide glob, so the desktop patch and the preset copies do get their Loader metadata validated and their plugin specifiers held to a workspace-source `paths` mapping — that second check is what caught the missing `dsh-client-ui-directory-picker-native` entry. But two checks are scoped to the CLI by name: the dependency-declaration check reads `apps/cli/config` plus the example overlays, and the preset/host plane-separation check globs `apps/cli/config/agent-presets` alone. So nothing mechanical verifies that this app declares what its patch names, or that its preset copies stay off the host plane. Widening both scopes is the natural next change.
++
++The shipped preset roster is duplicated rather than shared: `apps/desktop/config/agent-presets/` is a copy of the CLI's, because the web layer moves the whole agent plane behind presets and a surface reaching that service with no root gives every session an empty tool catalog. Each app resolving a root beside its own config is the established arrangement, but the roster's content is now in two places; promoting it to something both apps depend on is deferred work.
+diff --git a/.agents/notes/implemented/architecture/2026-08-14-desktop-shell-protocol-carrier.zh.md b/.agents/notes/implemented/architecture/2026-08-14-desktop-shell-protocol-carrier.zh.md
+new file mode 100644
+index 0000000..63d9772
+--- /dev/null
++++ b/.agents/notes/implemented/architecture/2026-08-14-desktop-shell-protocol-carrier.zh.md
+@@ -0,0 +1,76 @@
++# Agent Note: 桌面端用协议处理器承载客户端，而非服务器
++
++Status: implemented
++
++[English](2026-08-14-desktop-shell-protocol-carrier.md) | 中文
++
++## Problem
++
++GUI 分层从一开始就为桌面外壳留了位置——[分层与 RPC 协议 Agent Note](2026-07-19-gui-layering-and-rpc-protocol.md) 把它列为即将到来的客户端，指明传输层是唯一的新代码（"would swap only doFetch"），并否决了按产品分包，从而使新增一个应用不需要新增任何包。载体层从另一侧给出同样的说法：`dsh-host-webserver` 只服务浏览器，桌面外壳"不复用它"。
++
++真正挡在路上的有两件事，都不是传输层。
++
++其一，浏览器客户端不是单个 bundle：四十多个 UI 能力以 `dsh.client` bundle 的形式由页面从 `/plugins/<id>/client.js` 拉取，由注入 index.html 的 `window.__DSH_BOOT__` 图寻址。这两者都是路由，落在桌面端本该舍弃的那台服务器上。
++
++其二，两个双face包硬性要求该服务器。`dsh-client-modules` 在服务注入里声明 `webServer`，并在服务构造函数中注册路由与 index tap；`dsh-client-connection` 的 node 半边对 `/api` 和两条 WebSocket 升级做同样的事。二者都不能靠从组合中移除该行来规避，因为启动图是从**活着且启用**的 Loader entry 扫描出来的——禁用任一行都会把它的浏览器半边从页面加载的名册中抹掉。而一个注入了组合永不提供的服务的行会停在 PENDING，`assertEntriesActivated` 会将其判为启动失败。
++
++## Decision
++
++桌面端是 `apps/desktop` 下的一个组装模块，不新增能力包，恰如分层 Agent Note 的要求。它叠加与 Web 端相同的两层 bundle patch，再加一层自己的 patch 移除浏览器载体行。随后由一个协议处理器回答那些行原先服务的每一条路径，读取的是同一批进程内服务。
++
++**`webServer` 在两个双face包中都成为可选载体。** 各自把服务器相关工作移到 `ctx.inject(['webServer'], …)` 之后——这正是本代码库自己对"可能缺席的服务"的写法，connection 半边早已如此对待 `apiProxy`。有服务器时注册行为不变；没有组合服务器时，这些行照样激活、照样发布服务、照样出现在启动图里，只是没注册任何路由。`dsh-client-modules` 的公开面本就足以支撑另一种载体：`graph()` 与 `clientPath(id)` 正是被移除的两个 effect 所构建之物，而 `injectBootManifest` 早已导出。
++
++**窗口跑在注册的 scheme 上，而非 `file:`。** 声明为 `standard`、`secure`、`supportFetchAPI` 的自定义 scheme 给页面一个正常的 origin，这是拉取式 bundle 名册与基于 `fetch` 的网关双方都需要的；`file:` 的 origin 报告为字符串 `null`，两者都承载不了。声明 `stream` 是为了下面的下行流。
++
++**下行流走 SSE，客户端从页面的 scheme 选出该载体。** `AbstractApiClient` 自身的 `openMux`/`openHost` 本就以 SSE 读取 `/api/events.mux` 与 `/api/events.host`，而 `toFetchHandler` 本就以那种方式服务这两条路径——同构的进程内载体正是建立在这两半之上。`WebApiClient` 用 WebSocket 覆盖它们，理由专属于"浏览器跑在 HTTP 上"；自定义 scheme 根本不承载 WebSocket，也不存在每 origin 的连接数预算。于是桌面载体就是 `doFetch` 走 `globalThis.fetch`，别无其他，继承那对 SSE 读取器。
++
++这个选择是页面的属性而非配置，因为客户端插件不接收配置：`__DSH_BOOT__` 图携带 `id`/`url`/`rev`/`inject`/`immediately`，不存在可以把载体选择穿进去的配置通道。`isShellCarried(protocol)` 把任何非 `http(s)` 的 scheme 读作外壳承载，这既选定 SSE 载体，也顺带判定了 `isLoopback`——进程内处理器与 loopback 一样本地，而该 scheme 的 authority 并不指称任何主机名分类器能裁决的东西。
++
++## What the shell replaces
++
++| 被移除的行 | 改由什么回答 |
++|---|---|
++| `webserver` | 注册的 scheme；不绑定任何 socket |
++| `web-runtime`（dist 兜底所有者、LAN 信任） | 处理器的静态资源分支；没有 bind 可供采样信任 |
++| `web-startup`（`--port`/`--host`/`--trusted-host`） | 无——它只配置上面两行 |
++| `client-hmr` | 暂时没有；它的重建流是一条 webserver 路由 |
++| `connection` 的 `/api` 路由与升级 | 处理器的网关分支，走同一个 `toFetchHandler` |
++| `client-modules` 的 `/plugins` 路由与 index tap | 处理器的 bundle 与 index 分支，走 `graph()`/`clientPath()` |
++
++`directory-picker` 是被改指而非移除：自适应选择器从服务器的 bind host 解析交互方式，因而注入 `webServer`。桌面窗口永远是该选择器解析为 `native` 的那种情形，所以 patch 直接钉住 `native` 后端及其界面。
++
++## What the Electron runtime forces
++
++有两条约束不是风格问题，而且在被理解之前各自代价是一个跑不起来的窗口。它们都无法从踩中它们的代码看出来。
++
++**启动不能挂在顶层的 `await app.whenReady()` 上。** Electron 在入口模块求值完成之前不会进入其消息循环，因此顶层 await 等待的那个 ready 事件永远不会触发：应用挂住，没有窗口、没有报错，而且——因为以 GUI 方式启动的 Electron 没有可达的 stdout——什么也不会打印出来。于是 `main.ts` 把整个启动放进 ready 回调，其 `catch` 通过 `dialog.showErrorBox` 上报，因为失败无处可去（没有终端可达）。那个对话框是同步且模态的，这对用户是正确的，做自动化时则值得知道：它会阻塞它所上报的那个循环。
++
++**Loader 的内部模块 loader 不可用，而且重编也修不了。** 裸插件 specifier 通常通过 Node 的内部 ESM loader 解析，Loader 借可选对等依赖 `node-addon-require-builtin` 触达它。在 Electron 下该 addon **能加载**——这不是 ABI 不匹配——随后拒绝服务：`requireBuiltin` 报告找不到兼容的 `GetAlignedPointerFromEmbedderData` 符号，因为它通过 V8 embedder slot 读取 Node 的模块 realm，而嵌入方并不暴露这些 slot。此时凡是声明过 base 的地方都会失去它：回退把裸名锚定在 Loader 包上，而宿主声明的任何东西在那里都解析不到。
++
++声明这类 base 的地方有两处，且两处原本是同一套回退，因此现在都改为以 `createRequire(base).resolve` 手工解析——`mountRootInclude` 的 root include 负责组合自身的行，`PresetTree.import` 负责 agent preset 内部的行。只修第一处的样子，就是"窗口能开但建不了会话"：树能启动、UI 能渲染，随后 `session.create` 失败，因为默认 preset 连一个工具都挂不上。第二处的 base 是另一个（harness 组合而非 preset 目录），这正是一处修复覆盖不了两处的原因。
++
++## Alternatives considered
++
++**用 Electron IPC 承载 `/api`。** 这是分层 Agent Note 勾勒的方案，可行，但代价严格更高而收获严格更少：IPC 桥接子类必须在两侧重新实现请求分帧，而两条下行流还需要第二套独立的流式机制，因为 IPC 没有响应体。把同样的路径服务在注册的 scheme 上，能让网关现成的 Fetch 处理器——含 SSE 编解码——原封不动承载一切，也让 `AbstractApiClient` 只剩一个被覆盖的方法。
++
++**用 `file://` 加载窗口。** 载体层自己的文档点了这条路的名，但它撑不过与客户端名册的正面接触：`file:` 页面发出的相对 fetch 没有 origin 可解析，于是插件 bundle 与 `/api` 都够不着。scheme 注册才是那句描述真正想要的东西。
++
++**保留 `webServer` 必需，绑定一个 loopback 服务器供外壳对话。** 否决：这会把整套 `/api` 浏览器信任栅栏——任何本地进程都能触达的端口、DNS 重绑定防御、一张信任清单——重新引入，去解决桌面端根本不存在的问题，因为唯一的调用方就是本进程打开的那个窗口。
++
++**给客户端插件一个配置通道，从 cordis.yml 选载体。** 按本仓库"插件中不得有硬编码可调项"的规则，这本该是常规做法。因不成比例而否决：启动图今天不携带配置，这么做意味着一个新的 wire 字段、一个新的 host 侧组合步骤、一条新的客户端管线——只为表达页面已然知道的一个事实。现成的先例是 fixture 载体，它同样由页面选出。
++
++**把桌面组合打包成 `dsh-desktop-app` bundle。** 推迟，而非否决。该 patch 目前是应用自己的文件，符合分层 Agent Note 的指示：混合体写在应用里而不打成包。若日后真有第二个端要叠加同一层，bundle 才成立。
++
++## Consequences
++
++桌面端不绑定端口、不暴露 loopback authority，因此 `/api` 信任栅栏在那里没有主体；渲染进程保持 context isolation 开启、Node 集成关闭，只通过处理器触达 host。客户端半边毫发无损——同一个前端、同一份名册、同一批插件——只多出一个十九行的载体子类。
++
++代价是两个包现在按条件注册路由，因此"connection 插件拥有 `/api`"只对有服务器的组合成立。各自在自己的说明文字里带上了这个条件，而启动图的后果（禁用一行就会让浏览器名册少一员）正是这个条件写成 `ctx.inject` 而非禁用行的原因。
++
++有两处改动越出了本端：`mountRootInclude` 的"已声明 base"分支与 `PresetTree.import`，在内部模块 loader 缺席时都不再退化为 Loader 自己的回退。这两条路径对既有的 bin 都是不可达的，所以别处的行为没有变化，但共享的 boot 与 preset 包现在承载了一条解析规则，而桌面端是它的第一个消费者。
++
++有一项能力没能随这次替换存活下来，而它不是传输层：index.html 变换。`tapIndex` 是一个插件扩展点——`client-modules` 贡献启动图，`ui-theme` 贡献已存主题——但 tap 表归 `dsh-host-webserver` 所有，因此没有服务器的组合根本没有可运行的链。外壳直接施加清单变换（因为它是承重的），其余贡献者被静默跳过；`ui-theme` 的首帧因此用默认值而非已存偏好。tap 表是落在"恰好最先需要它的那个载体"里的 harness 知识，所以正解是一个与载体无关的所有者，而不是在外壳里再抄一份链。
++
++`verify-cordis-config` 对这个端的覆盖是不均匀的，因为它的文件发现范围与各项检查的作用域并不一致。发现走的是全仓库 glob，所以桌面 patch 与 preset 副本的 Loader 元数据确实被校验，插件 specifier 也确实被要求有指向工作区源码的 `paths` 映射——正是后一项抓出了缺失的 `dsh-client-ui-directory-picker-native`。但有两项检查按名字锁定在 CLI 上：依赖声明检查读 `apps/cli/config` 加示例 overlay，而 preset／host 平面分离检查只 glob `apps/cli/config/agent-presets`。于是"本应用是否声明了其 patch 点名之物"与"其 preset 副本是否远离 host 平面"都没有任何机械校验。把这两个作用域放宽是自然的下一步改动。
++
++出厂 preset 名册是复制而非共享：`apps/desktop/config/agent-presets/` 是 CLI 那份的副本，因为 web 层把整个 agent plane 移到了 preset 之后，而一个触达该服务却没有 root 的端会让每个 session 拿到空的工具目录。每个应用在自己 config 旁解析一个 root 是既定安排，但名册内容现在存在两处；把它提升为两个应用共同依赖之物属于待办。
+diff --git a/docs/config-catalog.i18n.yaml b/docs/config-catalog.i18n.yaml
+index f5a845a..ce43f68 100644
+--- a/docs/config-catalog.i18n.yaml
++++ b/docs/config-catalog.i18n.yaml
+@@ -2,5 +2,5 @@
+ # side as of the last confirmed-consistent state. Both languages carry equal authority;
+ # after editing either side, bring the other along and re-record with:
+ #   pnpm run verify-translation-pairing --write docs/config-catalog.md
+-config-catalog.md: 20919b3fdc5ab26255465949d72bdce8d356a529
+-config-catalog.zh.md: 8dfb49df5e3f5906af859a4de83ebc44f315a0bd
++config-catalog.md: e61252c5ec52b5a5af1fce0b908609f1a19911b0
++config-catalog.zh.md: 45363bd67c98be00a1c4043984677750c4afd7de
+diff --git a/docs/config-catalog.md b/docs/config-catalog.md
+index 20919b3..e61252c 100644
+--- a/docs/config-catalog.md
++++ b/docs/config-catalog.md
+@@ -391,8 +391,6 @@ Source: [`packages/shell/bash-sandbox/src/index.ts:35`](../packages/shell/bash-s
+ 
+ ## `@deepseek-ai/dsh-client-connection`
+ 
+-Requires: `webServer`
+-
+ ```ts config-catalog
+ /** Plugin config: the deployment's non-loopback serving authorities. */
+ export interface ConnectionConfig {
+@@ -410,7 +408,7 @@ export interface ConnectionConfig {
+ }
+ ```
+ 
+-Source: [`packages/client/connection/src/index.ts:50`](../packages/client/connection/src/index.ts)
++Source: [`packages/client/connection/src/index.ts:55`](../packages/client/connection/src/index.ts)
+ 
+ <a id="deepseek-aidsh-client-hmr"></a>
+ 
+@@ -3029,7 +3027,7 @@ These load from a `cordis.yml` entry with no `config:` block; they declare no co
+ - `@deepseek-ai/dsh-api-gateway` — requires `typert` ([`packages/api/gateway/src/index.ts`](../packages/api/gateway/src/index.ts))
+ - `@deepseek-ai/dsh-api-remotes` ([`packages/api/remotes/src/index.ts`](../packages/api/remotes/src/index.ts))
+ - `@deepseek-ai/dsh-client-locale` ([`packages/client/locale/src/index.ts`](../packages/client/locale/src/index.ts))
+-- `@deepseek-ai/dsh-client-modules` — requires `webServer` · `loader` ([`packages/client/modules/src/index.ts`](../packages/client/modules/src/index.ts))
++- `@deepseek-ai/dsh-client-modules` — requires `loader` ([`packages/client/modules/src/index.ts`](../packages/client/modules/src/index.ts))
+ - `@deepseek-ai/dsh-client-runtime` ([`packages/client/runtime/src/index.ts`](../packages/client/runtime/src/index.ts))
+ - `@deepseek-ai/dsh-client-ui-agent-preset` ([`packages/client/ui-agent-preset/src/index.ts`](../packages/client/ui-agent-preset/src/index.ts))
+ - `@deepseek-ai/dsh-client-ui-commands` ([`packages/client/ui-commands/src/index.ts`](../packages/client/ui-commands/src/index.ts))
+diff --git a/docs/config-catalog.zh.md b/docs/config-catalog.zh.md
+index 8dfb49d..45363bd 100644
+--- a/docs/config-catalog.zh.md
++++ b/docs/config-catalog.zh.md
+@@ -393,8 +393,6 @@ export type Config = LocalConfig
+ 
+ ## `@deepseek-ai/dsh-client-connection`
+ 
+-需要：`webServer`
+-
+ ```ts config-catalog
+ /** Plugin config: the deployment's non-loopback serving authorities. */
+ export interface ConnectionConfig {
+@@ -412,7 +410,7 @@ export interface ConnectionConfig {
+ }
+ ```
+ 
+-来源：[`packages/client/connection/src/index.ts:50`](../packages/client/connection/src/index.ts)
++来源：[`packages/client/connection/src/index.ts:55`](../packages/client/connection/src/index.ts)
+ 
+ <a id="deepseek-aidsh-client-hmr"></a>
+ 
+diff --git a/docs/event-producer-consumer.i18n.yaml b/docs/event-producer-consumer.i18n.yaml
+index 7e67006..205c9f4 100644
+--- a/docs/event-producer-consumer.i18n.yaml
++++ b/docs/event-producer-consumer.i18n.yaml
+@@ -2,5 +2,5 @@
+ # side as of the last confirmed-consistent state. Both languages carry equal authority;
+ # after editing either side, bring the other along and re-record with:
+ #   pnpm run verify-translation-pairing --write docs/event-producer-consumer.md
+-event-producer-consumer.md: 6a79e6f7ce5addc64b10efa8da7a886dcfb36dc2
+-event-producer-consumer.zh.md: f7576a8e28e4f1db2c65c324595c05c98b8fe488
++event-producer-consumer.md: 0a733c644c94a99287b77c44167acbb8c89ff85b
++event-producer-consumer.zh.md: 841f108a7cdb84ecc4489195b5c5da624fc4b0ac
+diff --git a/docs/event-producer-consumer.md b/docs/event-producer-consumer.md
+index 6a79e6f..0a733c6 100644
+--- a/docs/event-producer-consumer.md
++++ b/docs/event-producer-consumer.md
+@@ -69,7 +69,7 @@ This matrix shows which packages dispatch each harness-owned event and which pac
+ | Event string | Dispatchers | Listeners |
+ | --- | --- | --- |
+ | `internal/dispatch` | - | [`commands`](../packages/interaction/commands), [`compaction`](../packages/compaction/compaction), [`fs`](../packages/fs/fs), [`goal`](../packages/goal/goal), [`goal-round-driver`](../packages/goal/goal-round-driver), [`hook-protocol`](../packages/hooks/hook-protocol), [`llm-retry`](../packages/llm/llm-retry), [`permission-presets`](../packages/interaction/permission-presets), [`plan-mode`](../packages/plan/plan-mode), [`sandbox-policy`](../packages/sandbox/sandbox-policy), [`schedule`](../packages/schedule/schedule), [`scope`](../packages/core/scope), [`session`](../packages/core/session), [`session-title`](../packages/session/session-title), [`subagent`](../packages/subagent/subagent), [`terminal-bash`](../packages/terminal/terminal-bash), [`time-context`](../packages/context/time-context), [`tool-todo`](../packages/todo/tool-todo), [`tool-workflow`](../packages/workflow/tool-workflow), [`tools`](../packages/core/tools), [`user-approval`](../packages/interaction/user-approval), [`workflow`](../packages/workflow/workflow) |
+-| `internal/plugin` | - | `loader`, [`lsp-stdio`](../packages/lsp/lsp-stdio), `webserver` |
++| `internal/plugin` | - | `loader`, [`lsp-stdio`](../packages/lsp/lsp-stdio), `modules`, `webserver` |
+ | `internal/service` | - | [`agent-presets`](../packages/preset/agent-presets), `gateway` |
+ | `internal/status` | - | [`agent`](../packages/core/agent) |
+ 
+diff --git a/docs/event-producer-consumer.zh.md b/docs/event-producer-consumer.zh.md
+index f7576a8..841f108 100644
+--- a/docs/event-producer-consumer.zh.md
++++ b/docs/event-producer-consumer.zh.md
+@@ -71,7 +71,7 @@
+ | 事件字符串 | 派发方 | 监听方 |
+ | --- | --- | --- |
+ | `internal/dispatch` | - | [`commands`](../packages/interaction/commands), [`compaction`](../packages/compaction/compaction), [`fs`](../packages/fs/fs), [`goal`](../packages/goal/goal), [`goal-round-driver`](../packages/goal/goal-round-driver), [`hook-protocol`](../packages/hooks/hook-protocol), [`llm-retry`](../packages/llm/llm-retry), [`permission-presets`](../packages/interaction/permission-presets), [`plan-mode`](../packages/plan/plan-mode), [`sandbox-policy`](../packages/sandbox/sandbox-policy), [`schedule`](../packages/schedule/schedule), [`scope`](../packages/core/scope), [`session`](../packages/core/session), [`session-title`](../packages/session/session-title), [`subagent`](../packages/subagent/subagent), [`terminal-bash`](../packages/terminal/terminal-bash), [`time-context`](../packages/context/time-context), [`tool-todo`](../packages/todo/tool-todo), [`tool-workflow`](../packages/workflow/tool-workflow), [`tools`](../packages/core/tools), [`user-approval`](../packages/interaction/user-approval), [`workflow`](../packages/workflow/workflow) |
+-| `internal/plugin` | - | `loader`, [`lsp-stdio`](../packages/lsp/lsp-stdio), `webserver` |
++| `internal/plugin` | - | `loader`, [`lsp-stdio`](../packages/lsp/lsp-stdio), `modules`, `webserver` |
+ | `internal/service` | - | [`agent-presets`](../packages/preset/agent-presets), `gateway` |
+ | `internal/status` | - | [`agent`](../packages/core/agent) |
+ 
+diff --git a/docs/subsystems/client-modules.i18n.yaml b/docs/subsystems/client-modules.i18n.yaml
+index 7c76d39..36db174 100644
+--- a/docs/subsystems/client-modules.i18n.yaml
++++ b/docs/subsystems/client-modules.i18n.yaml
+@@ -2,5 +2,5 @@
+ # side as of the last confirmed-consistent state. Both languages carry equal authority;
+ # after editing either side, bring the other along and re-record with:
+ #   pnpm run verify-translation-pairing --write docs/subsystems/client-modules.md
+-client-modules.md: c2002b847cd15560ca4493ce6e8623667c395360
+-client-modules.zh.md: 88be252a7fdff6bca7e2d8eb4e37b9e1a75dda98
++client-modules.md: c14aa8795d7d2deb71c125ae4f40996cffc038e6
++client-modules.zh.md: 0091736b992d6e403b202180b9da05e2d51c1dee
+diff --git a/docs/subsystems/client-modules.md b/docs/subsystems/client-modules.md
+index c2002b8..c14aa87 100644
+--- a/docs/subsystems/client-modules.md
++++ b/docs/subsystems/client-modules.md
+@@ -114,5 +114,5 @@ onRebuilt(listener: (id: string, rev: string) => void): () => void
+ onGraphChanged(listener: () => void): () => void
+ ```
+ 
+-Source: [`packages/client/modules/src/index.ts:184`](../../packages/client/modules/src/index.ts)
++Source: [`packages/client/modules/src/index.ts:186`](../../packages/client/modules/src/index.ts)
+ <!-- END GENERATED cordis-surface -->
+diff --git a/docs/subsystems/client-modules.zh.md b/docs/subsystems/client-modules.zh.md
+index 88be252..0091736 100644
+--- a/docs/subsystems/client-modules.zh.md
++++ b/docs/subsystems/client-modules.zh.md
+@@ -114,5 +114,5 @@ onRebuilt(listener: (id: string, rev: string) => void): () => void
+ onGraphChanged(listener: () => void): () => void
+ ```
+ 
+-Source: [`packages/client/modules/src/index.ts:184`](../../packages/client/modules/src/index.ts)
++Source: [`packages/client/modules/src/index.ts:186`](../../packages/client/modules/src/index.ts)
+ <!-- END GENERATED cordis-surface -->
+diff --git a/knip.json b/knip.json
+index 3017292..348fe9f 100644
+--- a/knip.json
++++ b/knip.json
+@@ -740,6 +740,17 @@
+         "@deepseek-ai/.+"
+       ]
+     },
++    "apps/desktop": {
++      "entry": [
++        "src/main.ts"
++      ],
++      "project": [
++        "src/**/*.ts"
++      ],
++      "ignoreDependencies": [
++        "@deepseek-ai/.+"
++      ]
++    },
+     "packages/client/modules": {
+       "entry": [
+         "tests/**/*.spec.ts"
+diff --git a/packages/boot/app-boot/README.i18n.yaml b/packages/boot/app-boot/README.i18n.yaml
+index 81098dc..b09373b 100644
+--- a/packages/boot/app-boot/README.i18n.yaml
++++ b/packages/boot/app-boot/README.i18n.yaml
+@@ -2,5 +2,5 @@
+ # side as of the last confirmed-consistent state. Both languages carry equal authority;
+ # after editing either side, bring the other along and re-record with:
+ #   pnpm run verify-translation-pairing --write packages/boot/app-boot/README.md
+-README.md: 80f8e8a694b32eb8a1499f75a56de852f7106643
+-README.zh.md: c8396625f2f59008d71b865f35a04ba55bb313cd
++README.md: 2d8fd6955faba6e01292173a18a8b5d84a86652b
++README.zh.md: 27188a680d730809bd560f8b931085633a3a28df
+diff --git a/packages/boot/app-boot/README.md b/packages/boot/app-boot/README.md
+index 80f8e8a..2d8fd69 100644
+--- a/packages/boot/app-boot/README.md
++++ b/packages/boot/app-boot/README.md
+@@ -29,7 +29,9 @@ The Loader mounts entries concurrently, so a surface can already own the termina
+ 
+ `cordis:group` is registered beside `cordis:include` so a composition can give one `isolate` realm to a provider and its consumers together. Both load through the ambient module pipeline rather than the included tree's own specifier resolution, which is what lets a composition outside this workspace — an agent preset under the Harness home — use a group row at all.
+ 
+-Bare plugin specifiers in a config (`@deepseek-ai/dsh-*`, npm packages) resolve through the Cordis Loader's internal module loader. They resolve from the config directory by default; a closed runtime passes `bareModuleBaseUrl` to `boot` or `mountRootInclude` so its installed package tree remains authoritative even when the config lives inside another Node project. Relative specifiers always resolve against the config directory. Repository bins install Loader's optional `node-addon-require-builtin` peer; external callers must supply it or install plugins where plain Node import resolution can find them. The built `dsh-app-boot` artifact embeds the statically mounted Include implementation while leaving Loader external, so the include tree and host bind to one Loader peer. The `pnpm dsh` source path additionally maps manifest-declared workspace packages to their TypeScript source; its configuration gate requires every shipped raw/Web bare plugin to appear in the resolver manifest's `dependencies`.
++Bare plugin specifiers in a config (`@deepseek-ai/dsh-*`, npm packages) resolve through the Cordis Loader's internal module loader. They resolve from the config directory by default; a closed runtime passes `bareModuleBaseUrl` to `boot` or `mountRootInclude` so its installed package tree remains authoritative even when the config lives inside another Node project. Relative specifiers always resolve against the config directory. Repository bins install Loader's optional `node-addon-require-builtin` peer; external callers must supply it or install plugins where plain Node import resolution can find them.
++
++A declared `bareModuleBaseUrl` holds even where that internal loader is unavailable: the accessor reads Node's module realm through V8 embedder slots, which an embedder such as Electron does not expose, so the specifier is then resolved against the same base with `createRequire(...).resolve` and imported by file URL. Without that path a bare name would fall back to the Loader package's own location, where a plugin the host declares does not resolve at all. The default (no base named) keeps the Loader's own fallback. The built `dsh-app-boot` artifact embeds the statically mounted Include implementation while leaving Loader external, so the include tree and host bind to one Loader peer. The `pnpm dsh` source path additionally maps manifest-declared workspace packages to their TypeScript source; its configuration gate requires every shipped raw/Web bare plugin to appear in the resolver manifest's `dependencies`.
+ 
+ This package carries no loader hooks and no dev-mode surface. The [`dsh` app](../../../apps/cli/README.md) owns its Node source-launch hook and consumes these helpers for the boot sequence; built consumers continue to use plain Node package resolution.
+ 
+diff --git a/packages/boot/app-boot/README.zh.md b/packages/boot/app-boot/README.zh.md
+index c839662..27188a6 100644
+--- a/packages/boot/app-boot/README.zh.md
++++ b/packages/boot/app-boot/README.zh.md
+@@ -29,7 +29,9 @@ Loader 并发挂载各个条目，因此当其他环节失败时，某个界面
+ 
+ `cordis:group` 与 `cordis:include` 一并注册，使一份组装能把一个提供方与它的消费方放进同一个 `isolate` realm。两者都通过宿主的模块管线加载，而非被包含树自身的说明符解析，这正是让本工作区之外的组装——放在 harness home 下的 agent preset——能够使用 group 行的原因。
+ 
+-配置中的裸插件 specifier（`@deepseek-ai/dsh-*`、npm 包）通过 Cordis Loader 的内部模块 loader 解析。默认情况下，它们从配置目录解析；封闭运行时会向 `boot` 或 `mountRootInclude` 传入 `bareModuleBaseUrl`，使已安装包树保持权威，即使配置位于另一个 Node 项目中也不受遮蔽。相对 specifier 始终以配置目录为基准解析。仓库 bin 会安装 Loader 的可选对等依赖（peer dependency） `node-addon-require-builtin`；外部调用方必须提供该组件，或者把插件安装到普通 Node import 解析可以找到的位置。构建后的 `dsh-app-boot` 产物内嵌静态挂载的 Include 实现，但仍将 Loader 保持为外部依赖，因此 include 树与宿主会绑定到同一个 Loader peer。`pnpm dsh` 源码路径还会将 manifest（元数据清单）声明的 workspace 包映射到其 TypeScript 源码；其配置门禁要求每个随附的原始／Web 裸插件都出现在解析所用 manifest 的 `dependencies` 中。
++配置中的裸插件 specifier（`@deepseek-ai/dsh-*`、npm 包）通过 Cordis Loader 的内部模块 loader 解析。默认情况下，它们从配置目录解析；封闭运行时会向 `boot` 或 `mountRootInclude` 传入 `bareModuleBaseUrl`，使已安装包树保持权威，即使配置位于另一个 Node 项目中也不受遮蔽。相对 specifier 始终以配置目录为基准解析。仓库 bin 会安装 Loader 的可选对等依赖（peer dependency） `node-addon-require-builtin`；外部调用方必须提供该组件，或者把插件安装到普通 Node import 解析可以找到的位置。
++
++已声明的 `bareModuleBaseUrl` 在该内部 loader 不可用时依然成立：该访问器通过 V8 embedder slot 读取 Node 的模块 realm，而像 Electron 这样的嵌入方并不暴露它们，此时 specifier 会以同一 base 用 `createRequire(...).resolve` 解析，再按 file URL 导入。没有这条路径，裸名会回退到 Loader 包自身的位置，而宿主声明的插件在那里根本解析不到。默认情形（未指定 base）保留 Loader 自己的回退。构建后的 `dsh-app-boot` 产物内嵌静态挂载的 Include 实现，但仍将 Loader 保持为外部依赖，因此 include 树与宿主会绑定到同一个 Loader peer。`pnpm dsh` 源码路径还会将 manifest（元数据清单）声明的 workspace 包映射到其 TypeScript 源码；其配置门禁要求每个随附的原始／Web 裸插件都出现在解析所用 manifest 的 `dependencies` 中。
+ 
+ 此包不包含 loader 钩子，也不提供开发模式接口。[`dsh` 应用](../../../apps/cli/README.md) 持有自己的 Node 源码启动钩子，并在启动序列中使用这些 helper；构建后的消费方仍使用普通 Node 包解析。
+ 
+diff --git a/packages/boot/app-boot/src/index.ts b/packages/boot/app-boot/src/index.ts
+index 9be6694..72f8cac 100644
+--- a/packages/boot/app-boot/src/index.ts
++++ b/packages/boot/app-boot/src/index.ts
+@@ -7,6 +7,7 @@
+  */
+ 
+ import { pathToFileURL } from 'node:url'
++import { createRequire } from 'node:module'
+ import { readFileSync } from 'node:fs'
+ import { parseEnv } from 'node:util'
+ import { basename, dirname, isAbsolute, resolve } from 'node:path'
+@@ -496,10 +497,13 @@ export async function mountRootInclude(
+         const specifier = isAbsolute(name) ? pathToFileURL(name).href : name
+         if (name.startsWith('.') || name.startsWith('cordis:')) return super.import(specifier, getOuterStack)
+         const internal = this.ctx.loader.internal
+-        /* v8 ignore next -- Node supplies the internal loader; this preserves the
+-           original diagnostic for hypothetical embedders without it. */
+-        if (internal === undefined) return super.import(specifier, getOuterStack)
+-        return internal.import(specifier, bareModuleBaseUrl, {})
++        if (internal !== undefined) return internal.import(specifier, bareModuleBaseUrl, {})
++        // No internal ESM loader: resolve against the same base by hand. The
++        // accessor reads Node's module realm through V8 embedder slots, which
++        // an embedder such as Electron does not expose, and there `super.import`
++        // would anchor the bare name at the Loader package instead of the base
++        // this class exists to honor — the specifier would not resolve at all.
++        return import(pathToFileURL(createRequire(bareModuleBaseUrl).resolve(name)).href)
+       }
+     }
+   // `cordis:group` alongside it: a group row is how a composition gives one
+diff --git a/packages/client/connection/README.i18n.yaml b/packages/client/connection/README.i18n.yaml
+index 4745644..b5edd87 100644
+--- a/packages/client/connection/README.i18n.yaml
++++ b/packages/client/connection/README.i18n.yaml
+@@ -2,5 +2,5 @@
+ # side as of the last confirmed-consistent state. Both languages carry equal authority;
+ # after editing either side, bring the other along and re-record with:
+ #   pnpm run verify-translation-pairing --write packages/client/connection/README.md
+-README.md: f0a707cc5f3a962c7852f7323c727d0a39a57b10
+-README.zh.md: b529eebf9af93e36b6b92c19964678b7f5a04ea1
++README.md: bcab6f431492aa84761841fd720808b33a3c4f87
++README.zh.md: e8b911fbe79fa85009b4428d7bd730e7ff0150b9
+diff --git a/packages/client/connection/README.md b/packages/client/connection/README.md
+index f0a707c..bcab6f4 100644
+--- a/packages/client/connection/README.md
++++ b/packages/client/connection/README.md
+@@ -2,7 +2,7 @@
+ 
+ English | [中文](README.zh.md)
+ 
+-Wire consumer layer: the client plugin's apply mounts `ctx.connection` (shared api client + current-page loopback state + observable generation-scoped `hostDescription` + single-consumer stream-loop starter); the export face carries the wire contract types, the `AbstractApiClient` abstraction, and the loop's sink/config types. Each successful readiness handshake publishes the exact `host.describe` value before `onConnected`; generation loss and explicit stop clear it, so native-capability consumers never retain a disconnected answer. The browser carrier uses HTTP POST for unary and respond operations and opens one downlink-only WebSocket each for `events.mux` and `events.host`; the in-process carrier satisfies the same two-stream abstraction. The Host half owns the single `/api` route and its Fetch bridge; a registered Typert interceptor claims its Remote endpoints before the API Proxy fallback. Loopback hostname classification stays package-internal: the `/api` Host fence and WebSocket upgrades use it directly, while other client plugins consume the derived `ctx.connection.isLoopback` state. The node half's `/api` route pins the privileged method set (`host.pickDirectory`, `host.openPath`, and the whole configuration plane — `settings.describe`/`openDocument`/`update`/`replace`/`mutate` and `credentials.describe`/`set`/`unset`; reads and native actions included, since describing returns the exposed configuration, opening acts on the Host desktop, and probing an arbitrary reference reports where a credential comes from — and the agent-preset authoring plane, `agentPreset.read`/`copy`/`openDocument`/`remove`, since a composition names the plugins a session runs, so reading one is reconnaissance, and copy/remove/openDocument manage the roster and drive the host desktop (authoring is copy-only, so none of them accepts composition text or a path); `agentPreset.list` and `agentPreset.select` stay out — the roster carries only ids and trust, and choosing a preset grants nothing `session.create`'s own `agentPreset` did not, over a default that already carries bash) to loopback by passing the trust fence with an empty trust list — a declared `trustedHosts` authority reaches every other method, while these stay loopback-local until a real authentication layer exists. The platform carriers and ConnectionController loop are package-internal; apply selects and drives them. The downlink boundary is documented in the [WebSocket downlink carrier Agent Note](../../../.agents/notes/implemented/architecture/2026-08-04-websocket-downlink-carrier.md).
++Wire consumer layer: the client plugin's apply mounts `ctx.connection` (shared api client + current-page loopback state + observable generation-scoped `hostDescription` + single-consumer stream-loop starter); the export face carries the wire contract types, the `AbstractApiClient` abstraction, and the loop's sink/config types. Each successful readiness handshake publishes the exact `host.describe` value before `onConnected`; generation loss and explicit stop clear it, so native-capability consumers never retain a disconnected answer. The browser carrier uses HTTP POST for unary and respond operations and opens one downlink-only WebSocket each for `events.mux` and `events.host`; the in-process carrier satisfies the same two-stream abstraction. Apply picks between them from the page's scheme: anything but `http(s)` means an application's protocol handler serves both the page and `/api` in-process, which carries no WebSocket, so that carrier keeps the base class's SSE downlinks and counts as loopback for `ctx.connection.isLoopback`. The Host half owns the single `/api` route and its Fetch bridge; a registered Typert interceptor claims its Remote endpoints before the API Proxy fallback. That route and both upgrades are registered only where the composition mounts a `webServer` — a shell that answers `/api` itself composes this row with no server at all. Loopback hostname classification stays package-internal: the `/api` Host fence and WebSocket upgrades use it directly, while other client plugins consume the derived `ctx.connection.isLoopback` state. The node half's `/api` route pins the privileged method set (`host.pickDirectory`, `host.openPath`, and the whole configuration plane — `settings.describe`/`openDocument`/`update`/`replace`/`mutate` and `credentials.describe`/`set`/`unset`; reads and native actions included, since describing returns the exposed configuration, opening acts on the Host desktop, and probing an arbitrary reference reports where a credential comes from — and the agent-preset authoring plane, `agentPreset.read`/`copy`/`openDocument`/`remove`, since a composition names the plugins a session runs, so reading one is reconnaissance, and copy/remove/openDocument manage the roster and drive the host desktop (authoring is copy-only, so none of them accepts composition text or a path); `agentPreset.list` and `agentPreset.select` stay out — the roster carries only ids and trust, and choosing a preset grants nothing `session.create`'s own `agentPreset` did not, over a default that already carries bash) to loopback by passing the trust fence with an empty trust list — a declared `trustedHosts` authority reaches every other method, while these stay loopback-local until a real authentication layer exists. The platform carriers and ConnectionController loop are package-internal; apply selects and drives them. The downlink boundary is documented in the [WebSocket downlink carrier Agent Note](../../../.agents/notes/implemented/architecture/2026-08-04-websocket-downlink-carrier.md).
+ 
+ ## /api browser-trust fence
+ 
+diff --git a/packages/client/connection/README.zh.md b/packages/client/connection/README.zh.md
+index b529eeb..e8b911f 100644
+--- a/packages/client/connection/README.zh.md
++++ b/packages/client/connection/README.zh.md
+@@ -2,7 +2,7 @@
+ 
+ [English](README.md) | 中文
+ 
+-协议消费层：客户端插件的 apply 会挂载 `ctx.connection`（共享 API 客户端 + 当前页面的 loopback 状态 + 可观察且按 generation 生效的 `hostDescription` + 单消费方流循环启动器）；导出表层携带协议约定类型、`AbstractApiClient` 抽象，以及循环的 sink／配置类型。每次就绪握手成功后，都会在 `onConnected` 之前发布完整的 `host.describe` 值；generation 失效或显式 stop 会清空它，因此原生能力消费者不会保留已经断线的判断。浏览器载体以 HTTP POST 发送 unary／respond，并为 `events.mux` 与 `events.host` 各开一条只下行的 WebSocket；进程内载体满足同一双流抽象。Host half 持有唯一 `/api` route 及其 Fetch bridge；已注册的 Typert interceptor 会先认领自己的 Remote endpoint，未认领请求再回退 API Proxy。Loopback hostname 判定逻辑留在包内部：`/api` Host fence 与 WebSocket upgrade 会直接使用它，其他客户端插件则消费派生的 `ctx.connection.isLoopback` 状态。node 半侧的 `/api` 路由让特权方法集（`host.pickDirectory`、`host.openPath`，以及整个配置面——`settings.describe`/`openDocument`/`update`/`replace`/`mutate` 与 `credentials.describe`/`set`/`unset`；读取与原生操作也在内，因为 describe 会返回已暴露的配置、打开操作会作用于 Host 桌面，而探测任意引用会报出某条凭据来自何处——以及 agent（智能体） preset 的创作面 `agentPreset.read`/`copy`/`openDocument`/`remove`，因为组装指明了一个会话所运行的插件，读取它是侦察，而 copy/remove/openDocument 管理名单并驱动宿主桌面（创作只有复制一种写入，因此这些方法都不接收组装文本或路径）；`agentPreset.list` 与 `agentPreset.select` 不在其中——名单只携带 id 与信任级别，而选择一个 preset 并不比 `session.create` 自带的 `agentPreset` 多给任何能力，何况默认 preset 本就带着 bash）以空信任表过信任 fence，从而钉在回环——已声明的 `trustedHosts` 授权可达其余全部方法，而这些方法在真正的认证层出现之前仍只限回环本机。平台载体与 ConnectionController 循环属于包内部；apply 负责选择并驱动它们。下行边界见 [WebSocket 下行载体 Agent Note](../../../.agents/notes/implemented/architecture/2026-08-04-websocket-downlink-carrier.md)。
++协议消费层：客户端插件的 apply 会挂载 `ctx.connection`（共享 API 客户端 + 当前页面的 loopback 状态 + 可观察且按 generation 生效的 `hostDescription` + 单消费方流循环启动器）；导出表层携带协议约定类型、`AbstractApiClient` 抽象，以及循环的 sink／配置类型。每次就绪握手成功后，都会在 `onConnected` 之前发布完整的 `host.describe` 值；generation 失效或显式 stop 会清空它，因此原生能力消费者不会保留已经断线的判断。浏览器载体以 HTTP POST 发送 unary／respond，并为 `events.mux` 与 `events.host` 各开一条只下行的 WebSocket；进程内载体满足同一双流抽象。apply 依据页面的 scheme 在两者间选择：除 `http(s)` 之外的任何 scheme 都意味着由某个应用的协议处理器在进程内提供页面与 `/api`，而它不承载 WebSocket，于是该载体保留基类的 SSE 下行流，并在 `ctx.connection.isLoopback` 上计为 loopback。Host half 持有唯一 `/api` route 及其 Fetch bridge；已注册的 Typert interceptor 会先认领自己的 Remote endpoint，未认领请求再回退 API Proxy。该路由与两条 upgrade 仅在组合挂载了 `webServer` 时注册——自己回答 `/api` 的外壳会在完全没有服务器的情况下组合这一行。Loopback hostname 判定逻辑留在包内部：`/api` Host fence 与 WebSocket upgrade 会直接使用它，其他客户端插件则消费派生的 `ctx.connection.isLoopback` 状态。node 半侧的 `/api` 路由让特权方法集（`host.pickDirectory`、`host.openPath`，以及整个配置面——`settings.describe`/`openDocument`/`update`/`replace`/`mutate` 与 `credentials.describe`/`set`/`unset`；读取与原生操作也在内，因为 describe 会返回已暴露的配置、打开操作会作用于 Host 桌面，而探测任意引用会报出某条凭据来自何处——以及 agent（智能体） preset 的创作面 `agentPreset.read`/`copy`/`openDocument`/`remove`，因为组装指明了一个会话所运行的插件，读取它是侦察，而 copy/remove/openDocument 管理名单并驱动宿主桌面（创作只有复制一种写入，因此这些方法都不接收组装文本或路径）；`agentPreset.list` 与 `agentPreset.select` 不在其中——名单只携带 id 与信任级别，而选择一个 preset 并不比 `session.create` 自带的 `agentPreset` 多给任何能力，何况默认 preset 本就带着 bash）以空信任表过信任 fence，从而钉在回环——已声明的 `trustedHosts` 授权可达其余全部方法，而这些方法在真正的认证层出现之前仍只限回环本机。平台载体与 ConnectionController 循环属于包内部；apply 负责选择并驱动它们。下行边界见 [WebSocket 下行载体 Agent Note](../../../.agents/notes/implemented/architecture/2026-08-04-websocket-downlink-carrier.md)。
+ 
+ ## /api 浏览器信任栅栏
+ 
+diff --git a/packages/client/connection/src/client/desktop-api-client.ts b/packages/client/connection/src/client/desktop-api-client.ts
+new file mode 100644
+index 0000000..3b902d9
+--- /dev/null
++++ b/packages/client/connection/src/client/desktop-api-client.ts
+@@ -0,0 +1,20 @@
++/** Desktop API carrier: every channel is a fetch against the shell's own protocol handler. */
++
++import { AbstractApiClient } from './api.ts'
++
++/**
++ * Shell-carried platform subclass. The page is served by an application's
++ * protocol handler rather than a web server, so `/api` resolves in-process and
++ * plain fetch is the whole transport.
++ *
++ * `openMux`/`openHost` are deliberately not overridden: the base class reads
++ * them as SSE, which is the codec `toFetchHandler` already serves, and the two
++ * reasons the browser subclass swaps in WebSockets are both absent here — a
++ * custom scheme carries no WebSocket at all, and there is no per-origin
++ * connection budget for two long-lived streams to exhaust.
++ */
++export class DesktopApiClient extends AbstractApiClient {
++  protected doFetch(input: URL, init?: RequestInit): Promise<Response> {
++    return globalThis.fetch(input, init)
++  }
++}
+diff --git a/packages/client/connection/src/client/index.ts b/packages/client/connection/src/client/index.ts
+index c4470b1..36870fe 100644
+--- a/packages/client/connection/src/client/index.ts
++++ b/packages/client/connection/src/client/index.ts
+@@ -1,11 +1,12 @@
+ /**
+- * Browser wire client. The plugin selects fixture or HTTP transport, provides
+- * the shared API client, and lets the runtime object layer start the stream
+- * controller with its sinks.
++ * Browser wire client. The plugin selects the carrier from the page it booted
++ * on — fixture, shell-carried, or web — provides the shared API client, and
++ * lets the runtime object layer start the stream controller with its sinks.
+  */
+ import type { Context } from '@deepseek-ai/cordis'
+ import type { HostDescription, IApiClient } from './api.ts'
+ import { ConnectionController, type ConnectionConfig, type ConnectionSinks, type ConnectionState } from './connection.ts'
++import { DesktopApiClient } from './desktop-api-client.ts'
+ import { FixtureApiClient } from './fixture.ts'
+ import { WebApiClient } from './web-api-client.ts'
+ import { createWebConnectionRpc } from './rpc.ts'
+@@ -52,6 +53,28 @@ export interface HostDescriptionSource {
+ /** Required services (none — this is the wire root). */
+ export const inject: string[] = []
+ 
++/** The schemes a browser deployment is served on; every other scheme is a shell's own. */
++const WEB_SCHEMES: ReadonlySet<string> = new Set(['http:', 'https:'])
++
++/**
++ * Whether the page came from an application's own protocol handler rather than
++ * a web server. A browser deployment is always http(s); a registered scheme
++ * means the shell serves the page and answers `/api` in-process, which decides
++ * both the carrier (SSE downlinks, since a custom scheme carries no WebSocket)
++ * and the loopback verdict (an in-process handler is as local as loopback,
++ * while the scheme's authority names nothing a hostname classifier can rule
++ * on).
++ *
++ * The test is positive rather than negated: an absent scheme is not evidence of
++ * a shell, and answering "shell" without evidence would move the browser
++ * deployment — the one that can actually be misread — onto the wrong carrier.
++ * @param protocol - the page's `location.protocol` including its trailing colon, absent outside a page.
++ * @returns whether a shell rather than a web server carries this page.
++ */
++function isShellCarried(protocol: string | undefined): boolean {
++  return protocol !== undefined && protocol !== '' && !WEB_SCHEMES.has(protocol)
++}
++
+ /**
+  * The ctx.connection service API: the API client plus a one-shot
+  * controller starter (the runtime plugin supplies sinks when its object layer
+@@ -84,8 +107,9 @@ export interface ConnectionHandle {
+ export function apply(ctx: Context): void {
+   const pageLocation = typeof location === 'undefined' ? undefined : location
+   const fixture = pageLocation !== undefined && new URLSearchParams(pageLocation.search).has('fixture')
++  const shellCarried = isShellCarried(pageLocation?.protocol)
+   const fixtureClient = fixture ? new FixtureApiClient() : undefined
+-  const api: IApiClient = fixtureClient ?? new WebApiClient()
++  const api: IApiClient = fixtureClient ?? (shellCarried ? new DesktopApiClient() : new WebApiClient())
+   const rpc = fixtureClient?.rpc ?? createWebConnectionRpc()
+   let started = false
+   let description: HostDescription | undefined
+@@ -103,7 +127,7 @@ export function apply(ctx: Context): void {
+   }
+   const handle: ConnectionHandle = {
+     api,
+-    isLoopback: pageLocation === undefined || isLoopbackHostname(pageLocation.hostname),
++    isLoopback: pageLocation === undefined || shellCarried || isLoopbackHostname(pageLocation.hostname),
+     hostDescription: {
+       getSnapshot: () => description,
+       subscribe: (listener) => {
+diff --git a/packages/client/connection/src/index.ts b/packages/client/connection/src/index.ts
+index 3508491..1f12171 100644
+--- a/packages/client/connection/src/index.ts
++++ b/packages/client/connection/src/index.ts
+@@ -43,8 +43,13 @@ function assertImageBodyCapacity(ctx: Context, maxRequestBodyBytes: number): voi
+   }
+ }
+ 
+-/** Services required before providing Connection; API Proxy is an optional `/api` fallback. */
+-export const inject = ['webServer']
++/**
++ * Services required before providing Connection: none. The HTTP carrier and
++ * the API Proxy are both optional — `webServer` gates the `/api` route and the
++ * downlink upgrades, so a shell that carries `/api` itself (a desktop protocol
++ * handler over `toFetchHandler`) composes this row with no server at all.
++ */
++export const inject: string[] = []
+ 
+ /** Plugin config: the deployment's non-loopback serving authorities. */
+ export interface ConnectionConfig {
+@@ -170,27 +175,33 @@ export function apply(ctx: Context, config?: ConnectionConfig): void {
+       await bridge(req, res, fetchHandler, maxRequestBodyBytes)
+     },
+   }
+-  ctx.effect(() => ctx.webServer.register(route), 'client-connection: /api route')
+-  ctx.inject(['apiProxy'], (apiCtx) => {
+-    assertImageBodyCapacity(apiCtx, maxRequestBodyBytes)
+-    const downlinks = new WebSocketDownlinks(apiCtx.apiProxy)
+-    const registerDownlink = (
+-      path: string,
+-      handle: WebUpgradeRoute['handler'],
+-    ): void => {
+-      apiCtx.effect(() => apiCtx.webServer.registerUpgrade({
+-        path,
+-        handler: (req, socket, head) => {
+-          if (!isTrustedApiRequest(req, trustedHosts)) {
+-            rejectWebSocketUpgrade(socket)
+-            return
+-          }
+-          return handle(req, socket, head)
+-        },
+-      }), `client-connection: ${path} WebSocket`)
+-    }
+-    apiCtx.effect(() => () => downlinks.close(), 'client-connection: WebSocket downlinks')
+-    registerDownlink(MUX_EVENTS_PATH, (req, socket, head) => { downlinks.handleMux(req, socket, head) })
+-    registerDownlink(HOST_EVENTS_PATH, (req, socket, head) => { downlinks.handleHost(req, socket, head) })
++  // Both the `/api` bridge and the two downlink upgrades are the browser
++  // carrier's half of this package. A desktop shell answers the same paths from
++  // its own protocol handler, where the downlinks ride the SSE codec instead of
++  // a WebSocket, so every registration below waits on the server being composed.
++  ctx.inject(['webServer'], (webCtx) => {
++    webCtx.effect(() => webCtx.webServer.register(route), 'client-connection: /api route')
++    webCtx.inject(['apiProxy'], (apiCtx) => {
++      assertImageBodyCapacity(apiCtx, maxRequestBodyBytes)
++      const downlinks = new WebSocketDownlinks(apiCtx.apiProxy)
++      const registerDownlink = (
++        path: string,
++        handle: WebUpgradeRoute['handler'],
++      ): void => {
++        apiCtx.effect(() => apiCtx.webServer.registerUpgrade({
++          path,
++          handler: (req, socket, head) => {
++            if (!isTrustedApiRequest(req, trustedHosts)) {
++              rejectWebSocketUpgrade(socket)
++              return
++            }
++            return handle(req, socket, head)
++          },
++        }), `client-connection: ${path} WebSocket`)
++      }
++      apiCtx.effect(() => () => downlinks.close(), 'client-connection: WebSocket downlinks')
++      registerDownlink(MUX_EVENTS_PATH, (req, socket, head) => { downlinks.handleMux(req, socket, head) })
++      registerDownlink(HOST_EVENTS_PATH, (req, socket, head) => { downlinks.handleHost(req, socket, head) })
++    })
+   })
+ }
+diff --git a/packages/client/connection/tsconfig.client.json b/packages/client/connection/tsconfig.client.json
+index 4d8621e..d1d47a5 100644
+--- a/packages/client/connection/tsconfig.client.json
++++ b/packages/client/connection/tsconfig.client.json
+@@ -9,6 +9,7 @@
+     "src/api-path.ts",
+     "src/client/api.ts",
+     "src/client/connection.ts",
++    "src/client/desktop-api-client.ts",
+     "src/client/fixture.ts",
+     "src/client/index.ts",
+     "src/client/random-uuid.ts",
+diff --git a/packages/client/modules/README.i18n.yaml b/packages/client/modules/README.i18n.yaml
+index a86bb34..ae8be99 100644
+--- a/packages/client/modules/README.i18n.yaml
++++ b/packages/client/modules/README.i18n.yaml
+@@ -2,5 +2,5 @@
+ # side as of the last confirmed-consistent state. Both languages carry equal authority;
+ # after editing either side, bring the other along and re-record with:
+ #   pnpm run verify-translation-pairing --write packages/client/modules/README.md
+-README.md: efaff699839b977cc45f89f3c164402241b90dc2
+-README.zh.md: 6ab3c8494d7ea902e8b891008f236aec41301a35
++README.md: a62a1e7039a6e7748669259b49e0d589202b0da7
++README.zh.md: 75d37924cea18fb07252e3690a11941d2685888b
+diff --git a/packages/client/modules/README.md b/packages/client/modules/README.md
+index efaff69..a62a1e7 100644
+--- a/packages/client/modules/README.md
++++ b/packages/client/modules/README.md
+@@ -8,7 +8,9 @@ Lazy CJS model (web2): executing a plugin bundle only REGISTERS its factory (`wi
+ 
+ Resolution branch order (`import(specifier)`): platform seed word → shell instance; memoized record → surface; shell-own static registry (`registerStatic`, app-shell) → module; registered factory → materialize; graph row (`window.__DSH_BOOT__`) → load its external classic script + materialize; anything else throws — the runtime mirror of the build-time bundle purity gate. The synchronous `require` handed to factories walks the same order minus the asynchronous load branch and records observed edges into the module record. `prefetch` is the stage-one arrival hook (script load and factory registration only; concurrent calls share one in-flight task); `invalidate` drops the factory and materialized record so the next prefetch/import reloads the script (the HMR hook).
+ 
+-The Node half scans enabled Loader entries for web `dsh.client` packages, resolves each `exports["./client"]`, hashes the built bundle into the boot graph, and serves it with its source map under `/plugins`. Source launch maps host imports to TypeScript source but still consumes this built client export; missing files share one build instruction followed by a package/path list, while unrelated filesystem errors remain separate failures.
++The Node half scans enabled Loader entries for web `dsh.client` packages, resolves each `exports["./client"]`, and hashes the built bundle into the boot graph. Source launch maps host imports to TypeScript source but still consumes this built client export; missing files share one build instruction followed by a package/path list, while unrelated filesystem errors remain separate failures.
++
++Serving that graph is the carrier's job, and `webServer` is optional here. Where a composition mounts one, this half claims `/plugins` for the bundles and their source maps and taps the index render to inject the manifest. Where it does not — a desktop shell serving the page from its own protocol handler — the same two facts are read from `graph()` and `clientPath(id)`, so the table composes with no server row and no route at all.
+ 
+ ## Model Experience
+ 
+diff --git a/packages/client/modules/README.zh.md b/packages/client/modules/README.zh.md
+index 6ab3c84..75d3792 100644
+--- a/packages/client/modules/README.zh.md
++++ b/packages/client/modules/README.zh.md
+@@ -8,7 +8,9 @@
+ 
+ 解析分支顺序（`import(specifier)`）：平台种子词 → 外壳实例；记忆化记录 → 表层；外壳自身的静态注册表（`registerStatic`，app-shell）→ 模块；已注册 factory → 物化；模块图记录（`window.__DSH_BOOT__`）→ 加载外部 classic script + 物化；其他情况一律抛出异常。这是构建时 bundle 纯度门禁的运行时镜像。交给 factory 的同步 `require` 采用相同顺序，但不含异步加载分支，并把观察到的边记录到模块记录中。`prefetch` 是第一阶段到达钩子（只加载脚本并注册 factory；并发调用共享一个进行中的任务）；`invalidate` 会丢弃 factory 与物化记录，使下一次 prefetch/import 重新加载脚本；它是 HMR（热模块替换）钩子。
+ 
+-Node 侧会扫描已启用的 Loader 配置项以发现 web `dsh.client` 包，解析每个 `exports["./client"]`，把构建后的 bundle 哈希写入启动图，并通过 `/plugins` 提供该文件及其 sourcemap。源码启动会把宿主侧导入映射到 TypeScript 源码，但仍消费这一构建后的客户端导出；缺失文件共享一条构建说明，随后以包／路径列表列出各项，而无关的文件系统错误仍是独立故障。
++Node 侧会扫描已启用的 Loader 配置项以发现 web `dsh.client` 包，解析每个 `exports["./client"]`，并把构建后的 bundle 哈希写入启动图。源码启动会把宿主侧导入映射到 TypeScript 源码，但仍消费这一构建后的客户端导出；缺失文件共享一条构建说明，随后以包／路径列表列出各项，而无关的文件系统错误仍是独立故障。
++
++提供这张图是载体的职责，而 `webServer` 在这里是可选的。组合里挂了服务器时，这一侧会占用 `/plugins` 提供 bundle 及其 sourcemap，并 tap index 渲染以注入清单。没挂时——例如由自己的协议处理器提供页面的桌面外壳——同样这两项事实改从 `graph()` 与 `clientPath(id)` 读取，于是这张表可以在没有服务器行、也没有任何路由的情况下组合出来。
+ 
+ ## 模型体验
+ 
+diff --git a/packages/client/modules/src/index.ts b/packages/client/modules/src/index.ts
+index aa0ff5d..ff32269 100644
+--- a/packages/client/modules/src/index.ts
++++ b/packages/client/modules/src/index.ts
+@@ -2,10 +2,12 @@
+  * Node half of the client module system (`dsh.client` dual-face package): scans
+  * the host Loader's entries for packages declaring `dsh.client`, composes the
+  * `window.__DSH_BOOT__` entry graph (wire single source: {@link WebBootEntry}
+- * in `./client/manifest.ts`), serves `/plugins/<id>/client.js` and its source
+- * map, taps the index render to inject the boot manifest, and provides the
+- * `clientModuleHost` service (the HMR node half's registration/notification
+- * face).
++ * in `./client/manifest.ts`), and provides the `clientModuleHost` service (the
++ * HMR node half's registration/notification face). Where a `webServer` row is
++ * composed it also serves `/plugins/<id>/client.js` with its source map and
++ * taps the index render to inject the boot manifest; a shell that carries the
++ * browser itself reads {@link ClientModuleRegistry.graph} and
++ * {@link ClientModuleRegistry.clientPath} instead and needs no such row.
+  *
+  * Scanning is incremental per package — there is no full-rescan code path.
+  * Every cordis `internal/plugin` emission (fiber construction/disposal) marks
+@@ -182,7 +184,7 @@ export function injectBootManifest(html: string, graph: WebBootGraph): string {
+  * boot activation audit reports it).
+  */
+ export class ClientModuleRegistry extends Service {
+-  static inject = ['webServer', 'loader']
++  static inject = ['loader']
+ 
+   private readonly table = new Map<string, WebPluginRecord>()
+   // Negative verdicts (unresolvable specifier — builtins like cordis:include,
+@@ -238,14 +240,20 @@ export class ClientModuleRegistry extends Service {
+       throw new ClientPackageCompositionError(failures)
+     }
+ 
+-    ctx.effect(
+-      () => ctx.webServer.register({ kind: 'prefix', path: '/plugins', handler: this.serveBundle }),
+-      'client-modules: bundle route',
+-    )
+-    ctx.effect(
+-      () => ctx.webServer.tapIndex(html => injectBootManifest(html, this.composed)),
+-      'client-modules: boot manifest injection',
+-    )
++    // The HTTP carrier is optional. A browser deployment mounts webServer and
++    // reaches the table through these two routes; a desktop shell serves the
++    // same bundles and manifest from its own protocol handler over the public
++    // graph()/clientPath() face, and composes this table with no webServer row.
++    ctx.inject(['webServer'], (webCtx) => {
++      webCtx.effect(
++        () => webCtx.webServer.register({ kind: 'prefix', path: '/plugins', handler: this.serveBundle }),
++        'client-modules: bundle route',
++      )
++      webCtx.effect(
++        () => webCtx.webServer.tapIndex(html => injectBootManifest(html, this.composed)),
++        'client-modules: boot manifest injection',
++      )
++    })
+   }
+ 
+   /**
+diff --git a/packages/client/modules/tests/node-half.client.spec.ts b/packages/client/modules/tests/node-half.client.spec.ts
+index 9fbe144..11d3d63 100644
+--- a/packages/client/modules/tests/node-half.client.spec.ts
++++ b/packages/client/modules/tests/node-half.client.spec.ts
+@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
+ import { dirname, join } from 'node:path'
+ import { pathToFileURL } from 'node:url'
+ import { Context } from '@deepseek-ai/cordis'
+-import { afterEach, describe, expect, it } from 'vitest'
++import { afterEach, describe, expect, it, vi } from 'vitest'
+ import type { WebServer, WebRoute } from '@deepseek-ai/dsh-host-webserver'
+ import { ClientModuleRegistry } from '../src/index.ts'
+ 
+@@ -37,8 +37,12 @@ function writePackage(
+   return clientPath
+ }
+ 
+-/** Construct the node-half service and capture its plugin-bundle route. */
+-function constructWithRoute(packageNames: string[]): { service: ClientModuleRegistry; route: WebRoute } {
++/**
++ * Construct the node-half service and capture its plugin-bundle route. The
++ * route is registered from the optional-`webServer` inject, which settles as its
++ * own fiber rather than inside the constructor, so the wait is required.
++ */
++async function constructWithRoute(packageNames: string[]): Promise<{ service: ClientModuleRegistry; route: WebRoute }> {
+   const ctx = new Context()
+   ctx.baseUrl = pathToFileURL(root!).href + '/'
+   ctx.provide('loader', {
+@@ -59,17 +63,20 @@ function constructWithRoute(packageNames: string[]): { service: ClientModuleRegi
+   }
+   ctx.provide('webServer', webServer as WebServer)
+   const service = new ClientModuleRegistry(ctx)
+-  if (route === undefined) throw new Error('client bundle route was not registered')
+-  return { service, route }
++  const registered = await vi.waitFor(() => {
++    if (route === undefined) throw new Error('client bundle route was not registered')
++    return route
++  })
++  return { service, route: registered }
+ }
+ 
+ /** Construct the node-half service over the enabled fixture entries. */
+-function construct(packageNames: string[]): ClientModuleRegistry {
+-  return constructWithRoute(packageNames).service
++async function construct(packageNames: string[]): Promise<ClientModuleRegistry> {
++  return (await constructWithRoute(packageNames)).service
+ }
+ 
+ describe('client bundle activation', () => {
+-  it('allows sibling dsh roles', () => {
++  it('allows sibling dsh roles', async () => {
+     const currentName = '@fixture/current-client-field'
+     const clientPath = writePackage(currentName, {
+       dsh: {
+@@ -80,15 +87,17 @@ describe('client bundle activation', () => {
+     })
+     mkdirSync(dirname(clientPath), { recursive: true })
+     writeFileSync(clientPath, 'module.exports = {}\n')
+-    expect(construct([currentName]).graph().entries.map(entry => entry.id)).toEqual([currentName])
++    expect((await construct([currentName])).graph().entries.map(entry => entry.id)).toEqual([currentName])
+   })
+ 
+-  it('groups missing bundles under one source-build instruction with a package/path list', () => {
++  it('groups missing bundles under one source-build instruction with a package/path list', async () => {
+     const firstName = '@fixture/missing-first'
+     const secondName = '@fixture/missing-second'
+     const firstPath = writePackage(firstName)
+     const secondPath = writePackage(secondName)
+-    expect(() => construct([firstName, secondName])).toThrow([
++    // The activation scan throws from the constructor, which an async helper
++    // surfaces as a rejection rather than a synchronous throw.
++    await expect(construct([firstName, secondName])).rejects.toThrow([
+       'client-modules: 2 client packages failed to compose:',
+       '  client bundles not found; run `pnpm run build` before launch:',
+       `    - package: ${firstName}`,
+@@ -98,13 +107,13 @@ describe('client bundle activation', () => {
+     ].join('\n'))
+   })
+ 
+-  it('does not report other bundle read failures as missing builds', () => {
++  it('does not report other bundle read failures as missing builds', async () => {
+     const packageName = '@fixture/unreadable-client'
+     const clientPath = writePackage(packageName)
+     mkdirSync(clientPath, { recursive: true })
+     let thrown: unknown
+     try {
+-      construct([packageName])
++      await construct([packageName])
+     } catch (error) {
+       thrown = error
+     }
+@@ -121,7 +130,7 @@ describe('client bundle activation', () => {
+     writeFileSync(clientPath, 'module.exports = {}\n')
+     const map = '{"version":3,"sources":["src/client/index.tsx"]}\n'
+     writeFileSync(`${clientPath}.map`, map)
+-    const { route } = constructWithRoute([packageName])
++    const { route } = await constructWithRoute([packageName])
+     let status = 0
+     let headers: Record<string, string> | undefined
+     let body = ''
+diff --git a/packages/preset/agent-presets/src/mount.ts b/packages/preset/agent-presets/src/mount.ts
+index d9a7108..803a6c6 100644
+--- a/packages/preset/agent-presets/src/mount.ts
++++ b/packages/preset/agent-presets/src/mount.ts
+@@ -14,6 +14,7 @@
+  * @module @deepseek-ai/dsh-agent-presets/mount
+  */
+ 
++import { createRequire } from 'node:module'
+ import { isAbsolute } from 'node:path'
+ import { pathToFileURL } from 'node:url'
+ import { Context, type Fiber } from '@deepseek-ai/cordis'
+@@ -74,6 +75,13 @@ class PresetTree extends Include {
+    * filesystem path names neither base and becomes a file URL before Node's
+    * ESM loader receives it, which is required for drive-letter paths on
+    * Windows.
++   *
++   * Where that internal loader is absent the same base is honored by hand: the
++   * accessor reads Node's module realm through V8 embedder slots, which an
++   * embedder such as Electron does not expose, and `super.import` would resolve
++   * a bare name from the Loader package instead — where a harness dependency
++   * does not resolve at all, so every `@deepseek-ai/dsh-*` row in the preset
++   * would fail.
+    * @param name - the module specifier from the row.
+    * @param getOuterStack - the loader's stack composer for import diagnostics.
+    * @returns the imported module, or the `cordis:` builtin.
+@@ -85,10 +93,8 @@ class PresetTree extends Include {
+     if (base === undefined) return super.import(specifier, getOuterStack)
+     if (name.startsWith('.') || name.startsWith('cordis:')) return super.import(name, getOuterStack)
+     const internal = this.ctx.loader.internal
+-    /* v8 ignore next -- Node always supplies the internal module loader; the branch keeps a
+-       hypothetical embedder from losing the row's name in a resolution error. */
+-    if (internal === undefined) return super.import(specifier, getOuterStack)
+-    return internal.import(specifier, base, {})
++    if (internal !== undefined) return internal.import(specifier, base, {})
++    return import(pathToFileURL(createRequire(base).resolve(name)).href)
+   }
+ 
+   /**
+diff --git a/pnpm-workspace.yaml b/pnpm-workspace.yaml
+index e8d8ee5..86f00c3 100644
+--- a/pnpm-workspace.yaml
++++ b/pnpm-workspace.yaml
+@@ -42,6 +42,8 @@ allowBuilds:
+   lefthook: true
+   # Cross-platform boundary for the persistent PTY backend, including ConPTY on Windows.
+   node-pty: true
++  # The desktop shell's runtime; its postinstall fetches the platform binary.
++  electron: true
+   # Pulled in by @earendil-works/pi-ai (optional LLM API backend). pnpm lists
+   # them only because they ship lifecycle scripts, but those are no-ops we don't
+   # need, so we deny them — install still succeeds.
+diff --git a/scripts/check-workspace-constraints.ts b/scripts/check-workspace-constraints.ts
+index 2974299..5fcc8f4 100644
+--- a/scripts/check-workspace-constraints.ts
++++ b/scripts/check-workspace-constraints.ts
+@@ -53,6 +53,10 @@ const releaseMemberDirectory = /^(?:packages\/[^/]+\/[^/]+|apps\/[^/]+|vendor\/[
+ const localArtifactDirs = new Set(['node_modules'])
+ const appPackageFiles: Readonly<Record<string, readonly string[]>> = {
+   '@deepseek-ai/dsh': ['lib/*.js', 'config'],
++  // The desktop shell ships its Electron main bundle, the shipped preset
++  // roster beside it, and the patch layer that turns the web composition into
++  // a desktop one.
++  '@deepseek-ai/dsh-desktop': ['lib/*.js', 'config', 'cordis.patch.yml'],
+   // The Web build emits sourcemaps for browser debugging; publishing them is
+   // what the payload policy forbids, so the bundle ships without them.
+   '@deepseek-ai/dsh-web-frontend': ['dist', '!dist/**/*.map'],
+diff --git a/tsconfig.base.json b/tsconfig.base.json
+index 16d69db..a058a90 100644
+--- a/tsconfig.base.json
++++ b/tsconfig.base.json
+@@ -213,6 +213,7 @@
+       "@deepseek-ai/dsh-client-ui-user-questions": ["./packages/client/ui-user-questions/src"],
+       "@deepseek-ai/dsh-client-ui-trajectory": ["./packages/client/ui-trajectory/src"],
+       "@deepseek-ai/dsh-client-ui-workspace": ["./packages/client/ui-workspace/src"],
++      "@deepseek-ai/dsh-client-ui-directory-picker-native": ["./packages/client/ui-directory-picker-native/src"],
+       "@deepseek-ai/dsh-client-ui-theme": ["./packages/client/ui-theme/src"],
+       "@deepseek-ai/dsh-client-ui-settings": ["./packages/client/ui-settings/src"],
+       "@deepseek-ai/dsh-client-ui-settings-general": ["./packages/client/ui-settings-general/src"],
+diff --git a/tsconfig.host.json b/tsconfig.host.json
+index 4590362..8ee5247 100644
+--- a/tsconfig.host.json
++++ b/tsconfig.host.json
+@@ -83,6 +83,7 @@
+     "apps/web/tests/workflow-run.e2e.ts",
+     "apps/web/stress-tests/reasoning-chunks.stress.ts",
+     "apps/cli/tests/**/*.ts",
++    "apps/desktop/tests/**/*.ts",
+     "examples/*/src/**/*.ts",
+     "examples/*/start.ts",
+     "examples/*/tests/**/*.ts",
+@@ -293,6 +294,7 @@
+     { "path": "./packages/lsp/lsp" },
+     { "path": "./packages/lsp/lsp-stdio" },
+     { "path": "./packages/lsp/tool-lsp" },
+-    { "path": "./apps/cli" }
++    { "path": "./apps/cli" },
++    { "path": "./apps/desktop" }
+   ]
+ }
+diff --git a/tsdown.config.ts b/tsdown.config.ts
+index 5a0fcc8..f5d49fd 100644
+--- a/tsdown.config.ts
++++ b/tsdown.config.ts
+@@ -16,7 +16,7 @@ function isBuildFaceClient(value: unknown): boolean {
+ export default defineConfig(({ env }) => {
+   const client = isBuildFaceClient(env?.DSH_BUILD_FACE)
+   return {
+-    workspace: ['vendor/*', 'packages/*/*', 'apps/cli'],
++    workspace: ['vendor/*', 'packages/*/*', 'apps/cli', 'apps/desktop'],
+     entry: client ? '' : ['lib/types/{index,invariant,startup}.js'],
+     outDir: 'lib',
+     format: ['esm'],

@@ -1,0 +1,4 @@
+# dsh desktop root — an empty entry list. The tree is composed as patches:
+# dsh-base, then dsh-web-app, then this app's own cordis.patch.yml. Edit that
+# patch file, not this one.
+[]

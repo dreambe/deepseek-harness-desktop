@@ -1,0 +1,65 @@
+# The desktop patch layer: applied over dsh-base and dsh-web-app, it removes
+# the browser carrier and leaves the rest of the web composition intact.
+#
+# Everything the web surface needs a server for — the `/api` route, the plugin
+# bundle route, the dist fallback, and the boot-manifest index tap — the shell
+# answers from its own protocol handler instead (src/protocol.ts), reading the
+# same `apiProxy` and `clientModules` services this tree provides. So the rows
+# below are disabled for having no carrier to register on, not for being
+# unwanted: the client roster underneath them is unchanged.
+#
+# A patch replaces the targeted row's whole `config`, so each row restates
+# every key it owns.
+
+# ── the browser carrier and everything that binds to it ────────────────────
+
+# No port is bound at all. `dsh web`'s loopback authority does not exist here,
+# which also removes the /api trust fence's whole subject.
+- id: webserver
+  disabled: true
+
+# Provides `webRuntime` (LAN trust sampled from the bind) and mounts the dist
+# fallback owner. Both are the server's, and the shell owns dist serving.
+- id: web-runtime
+  disabled: true
+
+# Parses `--port`/`--host`/`--trusted-host` into `webStartup` for the two rows
+# above. With them gone it configures nothing.
+- id: web-startup
+  disabled: true
+
+# The client-plugin reload chain serves its rebuild stream over the webserver.
+# Desktop hot reload needs the shell to carry that stream; until it does, the
+# row would sit PENDING on a service the composition never provides.
+- id: client-hmr
+  disabled: true
+
+# ── rows the removed carrier used to feed ──────────────────────────────────
+
+# The node half's `/api` route and its two WebSocket downlinks are the browser
+# carrier's; on this surface the shell answers those paths and the downlinks
+# ride SSE. What stays is the browser half, which the roster below still loads.
+# `trustedHosts` was derived from `webRuntime` and names nothing here: the page
+# is not served over the network to anyone.
+- id: connection
+  inject: []
+  config:
+    trustedHosts: []
+
+# The adaptive chooser resolves the interaction from the server's bind host, so
+# it injects `webServer`. A desktop window is always at a real display with a
+# real filesystem, which is the situation the chooser resolves `native` for, so
+# both faces of that interaction are mounted directly instead.
+#
+# Disable-and-insert rather than renaming the row: a patch's `name` asserts the
+# target's identity and skips the whole patch on a mismatch, so repointing a row
+# at another package is not something a patch can express.
+- id: directory-picker
+  disabled: true
+
+- insert:
+    - id: directory-picker-native
+      name: '@deepseek-ai/dsh-host-directory-picker-native'
+
+    - id: ui-directory-picker-native
+      name: '@deepseek-ai/dsh-client-ui-directory-picker-native'

@@ -4,6 +4,8 @@
 
 A macOS application around the DeepSeek Harness web client: the same UI `dsh web` serves, in an Electron window that binds no port.
 
+![The main window: workspace, agent preset, permission mode, and model selector](assets/screenshots/main.png)
+
 ## What this is
 
 **It ships the browser UI unmodified.** Not a port, not a reimplementation — the window loads the very same `apps/web` build and the very same 37 client plugin bundles. There is no second UI to keep in sync, and this repository contains no UI code at all.
@@ -18,6 +20,12 @@ Only the carrier differs, and that is the whole of the work here:
 | ports bound | one | none |
 
 No port is bound and no loopback authority is exposed, so upstream's `/api` browser-trust fence has no subject here — the only caller is the window this process opened. The renderer runs with context isolation on and Node integration off.
+
+Everything upstream puts in the window comes along, including the agent presets — each one a different composition of tools, prompt sections, and delegation backends, switchable per session:
+
+![Switching agent preset: Standard, Code, Minimal, Creator](assets/screenshots/agent-presets.png)
+
+![Settings: agent preset, permission mode, language, appearance](assets/screenshots/settings.png)
 
 ## Download
 
@@ -51,7 +59,9 @@ cd ../deepseek-harness
 pnpm --filter @deepseek-ai/dsh-desktop run start
 ```
 
-Set `DEEPSEEK_API_KEY` in the environment or upstream's root `.env`, or configure a provider in the app under **Settings → Models**. Without a key the app opens and creates sessions but cannot send a turn.
+Set `DEEPSEEK_API_KEY` in the environment or upstream's root `.env`, or paste a key into the prompt on first launch — the same settings are reachable later under **Settings → Models**. Without a key the app opens and creates sessions but cannot send a turn.
+
+![First launch asks for an API key](assets/screenshots/first-run.png)
 
 `electron`'s postinstall fetches a ~116 MB binary from GitHub, and `setup-upstream.sh` fetches it explicitly if `pnpm install` skipped it (its side-effects cache can record the package as built while `node_modules/electron/dist` is absent). Where GitHub is slow, run the setup with a mirror — it is honored for that download only, rather than configured repository-wide, since it changes where a binary comes from:
 
